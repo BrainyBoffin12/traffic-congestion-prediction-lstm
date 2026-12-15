@@ -1,0 +1,5 @@
+model,input_hours,input_steps,validation_MAE,test_MAE,test_RMSE,test_R2
+LSTM_8step,2,8,0.16449,0.16307,0.21173,0.19337
+LSTM_16step,4,16,0.16397,0.16259,0.21129,0.19665
+LSTM_24step,6,24,0.16382,0.16229,0.21109,0.19817
+Persistence,0,0,,0.18648,0.24750,-0.10224

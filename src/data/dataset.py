@@ -1,3 +1,4 @@
+
 import numpy as np
 import torch
 from torch.utils.data import Dataset
@@ -5,8 +6,8 @@ from torch.utils.data import Dataset
 
 class TCIWindowDataset(Dataset):
     def __init__(self, X: np.ndarray, y: np.ndarray):
-        self.X = torch.from_numpy(X).unsqueeze(-1)
-        self.y = torch.from_numpy(y)
+        self.X = torch.from_numpy(X.astype(np.float32)).unsqueeze(-1)
+        self.y = torch.from_numpy(y.astype(np.float32))
 
     def __len__(self):
         return len(self.y)
@@ -15,7 +16,15 @@ class TCIWindowDataset(Dataset):
         return self.X[idx], self.y[idx]
 
 
-def load_split(npz_path, split_name: str) -> TCIWindowDataset:
-    data = np.load(npz_path, allow_pickle=True)
+def load_split(npz_path, split_name: str, stride: int = 1):
+    data = np.load(npz_path)
+
     mask = data["split"] == split_name
-    return TCIWindowDataset(data["X"][mask], data["y"][mask])
+    X = data["X"][mask]
+    y = data["y"][mask]
+
+    if stride > 1:
+        X = X[::stride]
+        y = y[::stride]
+
+    return TCIWindowDataset(X, y)

@@ -1,56 +1,74 @@
-# Data setup
 
-This is the one project in this set with no download script — the file
-needs to come from you, since neither of its real hosts is reachable from
-an automated fetch.
+# Dataset Setup
 
-## Option 1: UCI Machine Learning Repository (no account needed)
+## 1. Download the Porto Taxi Dataset
+
+The project uses the Porto Taxi Service Trajectory Prediction dataset from the ECML/PKDD 2015 challenge.
+
+Official UCI source:
 
 https://archive.ics.uci.edu/dataset/339/taxi+service+trajectory+prediction+challenge+ecml+pkdd+2015
 
-Click through to the data download link on that page. Save the result as
-`data/raw/train.csv`.
-
-## Option 2: Kaggle (needs a free account)
+Alternative Kaggle source:
 
 https://www.kaggle.com/c/pkdd-15-predict-taxi-service-trajectory-i/data
 
-This is the original competition the dataset was built for. Same data,
-just a different host.
+Download the dataset and place the CSV file here:
 
-Either way, you're looking for a single CSV file named `train.csv`
-(roughly 1.7 million rows, ~2GB uncompressed).
+`data/raw/train.csv`
 
-## Format
+The dataset contains approximately 1.7 million taxi trips and is approximately 2 GB uncompressed.
 
-```
-TRIP_ID, CALL_TYPE, ORIGIN_CALL, ORIGIN_STAND, TAXI_ID, TIMESTAMP,
-DAY_TYPE, MISSING_DATA, POLYLINE
-```
+## 2. Dataset Format
 
-`POLYLINE` is the important column: a JSON-style string containing every
-GPS ping for that trip, one pair per 15 seconds:
+The expected columns include:
 
-```
-"[[-8.618643,41.141412],[-8.618499,41.141376],...]"
-```
+- TRIP_ID
+- CALL_TYPE
+- ORIGIN_CALL
+- ORIGIN_STAND
+- TAXI_ID
+- TIMESTAMP
+- DAY_TYPE
+- MISSING_DATA
+- POLYLINE
 
-Note the order — it's `[longitude, latitude]`, not `[latitude, longitude]`.
+The POLYLINE column contains GPS coordinates encoded as a string.
 
-`TIMESTAMP` is a Unix epoch second marking when the trip started; each
-subsequent point in POLYLINE is 15 seconds after the last.
+Each coordinate is represented as:
 
-## Running preprocessing
+`[longitude, latitude]`
 
-```
+GPS observations are recorded at 15-second intervals.
+
+## 3. Generate Processed Datasets
+
+From the repository root, run:
+
+```bash
 python -m src.data.preprocess
 ```
 
-This is the slow step — it processes the raw CSV in chunks (never loading
-the whole 1.7M-row file into one DataFrame at once) and walks every
-consecutive pair of GPS points in every trip to compute a speed
-observation. On the full dataset, expect this to take a while; there's no
-shortcut around reading every row once.
+The preprocessing pipeline generates three datasets:
 
-Output is `data/processed/windows.npz` — sliding-window TCI sequences,
-split chronologically into train/val/test.
+- `windows_8.npz`: 8 historical steps (2 hours).
+- `windows_16.npz`: 16 historical steps (4 hours).
+- `windows_24.npz`: 24 historical steps (6 hours).
+
+All three datasets use the same target timestamps, target values, and chronological split assignments.
+
+Each file contains:
+
+- `X`: historical TCI input sequences.
+- `y`: future TCI targets.
+- `split`: train, validation, or test assignment.
+
+The prediction horizon is 2 time steps (30 minutes).
+
+Generated files are saved under `data/processed/` by default.
+
+## 4. Storage
+
+The raw dataset, processed NPZ files, and model checkpoints are excluded from Git tracking because of their size.
+
+They should be stored separately, for example in Google Drive, and made accessible to team members when reproducing the experiments.

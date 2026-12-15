@@ -1,225 +1,332 @@
-"""
-Turn raw Porto taxi GPS trajectories into a Traffic Congestion Index (TCI)
-time series per grid cell, then build sliding-window sequences for LSTM
-forecasting.
-
-Processes the raw CSV in chunks (it's normally ~1.7M rows with a full GPS
-polyline per row) and accumulates per-(grid cell, time bin) speed sums
-incrementally, rather than ever materializing every individual GPS-to-GPS
-hop as its own DataFrame row — that would be tens of millions of rows for
-the full dataset.
-
-Usage:
-    python -m src.data.preprocess --input data/raw/train.csv --output data/processed
-"""
-
 import argparse
 import ast
 import logging
 import math
-from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
 
 from src import config
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s"
+)
 logger = logging.getLogger(__name__)
 
 
-def haversine_km(lat1, lon1, lat2, lon2) -> float:
+def haversine_km(lat1, lon1, lat2, lon2):
     R = 6371.0
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    dphi = math.radians(lat2 - lat1)
-    dlambda = math.radians(lon2 - lon1)
-    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2)**2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2)**2
     return 2 * R * math.asin(math.sqrt(a))
 
 
-def parse_polyline(polyline_str: str):
-    """POLYLINE is a JSON-style string: "[[lon,lat],[lon,lat],...]" """
-    if not polyline_str or polyline_str == "[]":
-        return []
+def parse_polyline(value):
     try:
-        return ast.literal_eval(polyline_str)
-    except (ValueError, SyntaxError):
+        return ast.literal_eval(value) if value and value != "[]" else []
+    except (ValueError, SyntaxError, TypeError):
         return []
 
 
-def grid_cell_index(lat: float, lon: float):
-    row = int((lat - config.PORTO_MIN_LAT) / config.GRID_CELL_SIZE_DEG)
-    col = int((lon - config.PORTO_MIN_LON) / config.GRID_CELL_SIZE_DEG)
-    return row, col
-
-
-def time_bin_index(timestamp: int) -> int:
-    return int(timestamp // (config.TIME_BIN_MINUTES * 60))
-
-
-def in_porto_bounds(lat: float, lon: float) -> bool:
+def in_bounds(lat, lon):
     return (
         config.PORTO_MIN_LAT <= lat <= config.PORTO_MAX_LAT
         and config.PORTO_MIN_LON <= lon <= config.PORTO_MAX_LON
     )
 
 
-def accumulate_trip(row, accumulator: dict):
-    """
-    For one trip, compute speed for each consecutive GPS-ping pair and add
-    it to accumulator[(cell_row, cell_col, time_bin)] = [sum_speed, count].
-    """
+def grid_cell_index(lat, lon):
+    row = int((lat - config.PORTO_MIN_LAT) / config.GRID_CELL_SIZE_DEG)
+    col = int((lon - config.PORTO_MIN_LON) / config.GRID_CELL_SIZE_DEG)
+    return row, col
+
+
+def accumulate_trip(row, accumulator):
     if row.get("MISSING_DATA") in (True, "True", "true"):
         return
+
     points = parse_polyline(row["POLYLINE"])
     if len(points) < 2:
         return
 
     start_ts = int(row["TIMESTAMP"])
+
     for i in range(len(points) - 1):
         lon1, lat1 = points[i]
         lon2, lat2 = points[i + 1]
-        if not (in_porto_bounds(lat1, lon1) and in_porto_bounds(lat2, lon2)):
+
+        if not (in_bounds(lat1, lon1) and in_bounds(lat2, lon2)):
             continue
 
-        dist_km = haversine_km(lat1, lon1, lat2, lon2)
-        speed_kmh = dist_km / (config.GPS_PING_INTERVAL_SECONDS / 3600.0)
-        if speed_kmh > config.MAX_PLAUSIBLE_SPEED_KMH:
-            continue  # GPS noise, not a real speed
+        distance = haversine_km(lat1, lon1, lat2, lon2)
+        speed = distance / (
+            config.GPS_PING_INTERVAL_SECONDS / 3600
+        )
 
-        hop_ts = start_ts + i * config.GPS_PING_INTERVAL_SECONDS
-        mid_lat, mid_lon = (lat1 + lat2) / 2, (lon1 + lon2) / 2
-        cell = grid_cell_index(mid_lat, mid_lon)
-        tbin = time_bin_index(hop_ts)
+        if speed > config.MAX_PLAUSIBLE_SPEED_KMH:
+            continue
 
-        key = (cell[0], cell[1], tbin)
+        timestamp = start_ts + i * config.GPS_PING_INTERVAL_SECONDS
+        cell = grid_cell_index((lat1 + lat2) / 2, (lon1 + lon2) / 2)
+        time_bin = timestamp // (config.TIME_BIN_MINUTES * 60)
+
+        key = (cell[0], cell[1], time_bin)
         entry = accumulator.setdefault(key, [0.0, 0])
-        entry[0] += speed_kmh
+        entry[0] += speed
         entry[1] += 1
 
 
-def build_accumulator(csv_path: Path, chunksize: int = 20000) -> dict:
-    accumulator: dict = {}
-    n_trips = 0
+def build_accumulator(csv_path, chunksize=20000):
+    accumulator = {}
+    total = 0
+
     for chunk in pd.read_csv(csv_path, chunksize=chunksize):
         for _, row in chunk.iterrows():
             accumulate_trip(row, accumulator)
-        n_trips += len(chunk)
-        logger.info("Processed %d trips so far (%d grid-cell/time-bin buckets)",
-                    n_trips, len(accumulator))
+
+        total += len(chunk)
+        logger.info(
+            "Processed %d trips; %d buckets",
+            total, len(accumulator)
+        )
+
     return accumulator
 
 
-def accumulator_to_long_df(accumulator: dict) -> pd.DataFrame:
+def build_long_df(accumulator):
     records = [
-        {"cell_row": k[0], "cell_col": k[1], "time_bin": k[2],
-         "mean_speed_kmh": v[0] / v[1], "n_obs": v[1]}
-        for k, v in accumulator.items()
+        {
+            "cell_row": key[0],
+            "cell_col": key[1],
+            "time_bin": key[2],
+            "mean_speed": value[0] / value[1],
+            "n_obs": value[1],
+        }
+        for key, value in accumulator.items()
     ]
-    return pd.DataFrame.from_records(records)
+    return pd.DataFrame(records)
 
 
-def filter_active_cells(long_df: pd.DataFrame) -> pd.DataFrame:
-    totals = long_df.groupby(["cell_row", "cell_col"])["n_obs"].sum()
-    active_cells = totals[totals >= config.MIN_TOTAL_OBSERVATIONS_PER_CELL].index
-    long_df = long_df.set_index(["cell_row", "cell_col"])
-    long_df = long_df.loc[long_df.index.isin(active_cells)].reset_index()
-    return long_df
-
-
-def build_speed_matrix(long_df: pd.DataFrame) -> pd.DataFrame:
-    """Rows = time bins, columns = cell ids ('row_col' strings)."""
+def build_matrices(long_df):
     long_df = long_df.copy()
-    long_df["cell_id"] = long_df["cell_row"].astype(str) + "_" + long_df["cell_col"].astype(str)
-    # zero out low-confidence bins before pivoting
-    long_df.loc[long_df["n_obs"] < config.MIN_OBSERVATIONS_PER_BIN, "mean_speed_kmh"] = np.nan
-    matrix = long_df.pivot_table(
-        index="time_bin", columns="cell_id", values="mean_speed_kmh", aggfunc="mean"
+
+    long_df["cell_id"] = (
+        long_df["cell_row"].astype(str)
+        + "_"
+        + long_df["cell_col"].astype(str)
     )
-    matrix = matrix.sort_index()
-    full_index = range(int(matrix.index.min()), int(matrix.index.max()) + 1)
-    matrix = matrix.reindex(full_index)
-    matrix = matrix.ffill().bfill()
-    return matrix
+
+    first_bin = int(long_df["time_bin"].min())
+    last_bin = int(long_df["time_bin"].max())
+
+    long_df["time_bin"] -= first_bin
+
+    full_index = range(last_bin - first_bin + 1)
+
+    speed = long_df.pivot_table(
+        index="time_bin",
+        columns="cell_id",
+        values="mean_speed",
+        aggfunc="mean"
+    ).reindex(full_index)
+
+    counts = long_df.pivot_table(
+        index="time_bin",
+        columns="cell_id",
+        values="n_obs",
+        aggfunc="sum"
+    ).reindex(full_index)
+
+    speed = speed.reindex(columns=counts.columns)
+
+    speed[counts < config.MIN_OBSERVATIONS_PER_BIN] = np.nan
+
+    return speed, counts
 
 
-def speed_to_tci(speed_matrix: pd.DataFrame) -> pd.DataFrame:
-    free_flow = speed_matrix.quantile(config.FREE_FLOW_PERCENTILE, axis=0)
-    tci = 1.0 - speed_matrix.div(free_flow, axis=1)
-    return tci.clip(lower=0.0, upper=1.0)
-
-
-def select_cells(tci_df: pd.DataFrame) -> pd.DataFrame:
-    if config.MAX_CELLS is not None:
-        return tci_df.iloc[:, : config.MAX_CELLS]
-    return tci_df
-
-
-def build_windows(series: np.ndarray, input_steps: int, horizon: int):
-    X, y = [], []
-    n = len(series)
-    for start in range(0, n - input_steps - horizon + 1):
-        X.append(series[start : start + input_steps])
-        y.append(series[start + input_steps + horizon - 1])
-    return np.array(X, dtype=np.float32), np.array(y, dtype=np.float32)
-
-
-def chronological_split(n_rows: int):
+def chronological_split(n_rows):
     train_end = int(n_rows * config.TRAIN_FRACTION)
     val_end = train_end + int(n_rows * config.VAL_FRACTION)
     return train_end, val_end
 
 
+def prepare_tci(speed, counts, train_end):
+    # Select cells using training-period observations only.
+    training_counts = counts.iloc[:train_end].sum(axis=0)
+
+    active = training_counts[
+        training_counts >= config.MIN_TOTAL_OBSERVATIONS_PER_CELL
+    ].index
+
+    speed = speed[active].copy()
+
+    # Keep a mask of genuinely observed speed values.
+    observed = speed.notna().to_numpy()
+
+    # Calculate free-flow speed using training observations only.
+    free_flow = speed.iloc[:train_end].quantile(
+        config.FREE_FLOW_PERCENTILE,
+        axis=0
+    )
+
+    valid_cells = free_flow[
+        free_flow.notna() & (free_flow > 0)
+    ].index
+
+    speed = speed[valid_cells]
+    observed = speed.notna().to_numpy()
+    free_flow = free_flow[valid_cells]
+
+    # Calculate TCI before imputing missing values.
+    tci = 1.0 - speed.div(free_flow, axis=1)
+    tci = tci.clip(0.0, 1.0)
+
+    # Training-only median imputation. No backward filling.
+    training_medians = tci.iloc[:train_end].median(axis=0)
+
+    tci = tci.fillna(training_medians)
+    tci = tci.fillna(0.0)
+
+    return (
+        tci.to_numpy(dtype=np.float32),
+        observed,
+        list(valid_cells)
+    )
+
+
+def generate_datasets(tci, observed, train_end, val_end, output):
+    window_sizes = (8, 16, 24)
+    horizon = config.FORECAST_HORIZON_STEPS
+    max_window = max(window_sizes)
+
+    n_times, n_cells = tci.shape
+
+    # Identical target timeline for all experiments.
+    target_indices = np.arange(
+        max_window + horizon - 1,
+        n_times
+    )
+
+    datasets = {
+        size: {"X": [], "y": [], "split": []}
+        for size in window_sizes
+    }
+
+    for cell in range(n_cells):
+        series = tci[:, cell]
+
+        valid_targets = target_indices[
+            observed[target_indices, cell]
+        ]
+
+        if len(valid_targets) == 0:
+            continue
+
+        split = np.where(
+            valid_targets < train_end,
+            "train",
+            np.where(valid_targets < val_end, "val", "test")
+        )
+
+        targets = series[valid_targets]
+
+        for size in window_sizes:
+            starts = valid_targets - horizon - size + 1
+
+            windows = sliding_window_view(series, size)
+            X = windows[starts]
+
+            datasets[size]["X"].append(X.astype(np.float32))
+            datasets[size]["y"].append(targets.astype(np.float32))
+            datasets[size]["split"].append(split)
+
+    output.mkdir(parents=True, exist_ok=True)
+
+    for size in window_sizes:
+        parts = datasets[size]
+
+        X = np.concatenate(parts["X"], axis=0)
+        y = np.concatenate(parts["y"], axis=0)
+        split = np.concatenate(parts["split"], axis=0)
+
+        path = output / f"windows_{size}.npz"
+
+        np.savez_compressed(
+            path,
+            X=X,
+            y=y,
+            split=split
+        )
+
+        logger.info(
+            "%d-step dataset: %d samples | train=%d val=%d test=%d",
+            size,
+            len(X),
+            np.sum(split == "train"),
+            np.sum(split == "val"),
+            np.sum(split == "test")
+        )
+
+        logger.info("Saved: %s", path)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--input", type=Path, default=config.DATA_RAW_DIR / config.RAW_FILENAME)
-    parser.add_argument("--output", type=Path, default=config.DATA_PROCESSED_DIR)
+
+    parser.add_argument(
+        "--input",
+        type=Path,
+        default=config.DATA_RAW_DIR / config.RAW_FILENAME
+    )
+
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=config.DATA_PROCESSED_DIR
+    )
+
     args = parser.parse_args()
 
-    args.output.mkdir(parents=True, exist_ok=True)
+    logger.info("Reading raw GPS trajectories...")
 
-    logger.info("Reading and aggregating raw GPS trajectories from %s", args.input)
     accumulator = build_accumulator(args.input)
-    long_df = accumulator_to_long_df(accumulator)
-    logger.info("Raw grid-cell/time-bin buckets: %d", len(long_df))
+    long_df = build_long_df(accumulator)
 
-    long_df = filter_active_cells(long_df)
-    n_cells = long_df.groupby(["cell_row", "cell_col"]).ngroups
-    logger.info("Cells passing the %d-observation coverage filter: %d",
-                config.MIN_TOTAL_OBSERVATIONS_PER_CELL, n_cells)
+    logger.info("Raw buckets: %d", len(long_df))
 
-    speed_matrix = build_speed_matrix(long_df)
-    tci_df = speed_to_tci(speed_matrix)
-    tci_df = select_cells(tci_df)
-    logger.info("TCI matrix: %s (time bins x cells). TCI range: %.3f - %.3f",
-                tci_df.shape, tci_df.values.min(), tci_df.values.max())
+    speed, counts = build_matrices(long_df)
 
-    train_end, val_end = chronological_split(len(tci_df))
+    train_end, val_end = chronological_split(len(speed))
 
-    all_X, all_y, all_split = [], [], []
-    for cell in tci_df.columns:
-        series = tci_df[cell].to_numpy()
-        X, y = build_windows(series, config.INPUT_WINDOW_STEPS, config.FORECAST_HORIZON_STEPS)
-        target_indices = np.arange(len(X)) + config.INPUT_WINDOW_STEPS + config.FORECAST_HORIZON_STEPS - 1
-        splits = np.where(
-            target_indices < train_end, "train",
-            np.where(target_indices < val_end, "val", "test"),
-        )
-        all_X.append(X)
-        all_y.append(y)
-        all_split.append(splits)
-
-    X = np.concatenate(all_X, axis=0)
-    y = np.concatenate(all_y, axis=0)
-    split = np.concatenate(all_split, axis=0)
-
-    np.savez_compressed(args.output / "windows.npz", X=X, y=y, split=split)
     logger.info(
-        "Wrote %d windows (train=%d val=%d test=%d) to %s",
-        len(X), (split == "train").sum(), (split == "val").sum(),
-        (split == "test").sum(), args.output / "windows.npz",
+        "Time bins: %d | train boundary: %d | validation boundary: %d",
+        len(speed), train_end, val_end
     )
+
+    tci, observed, cells = prepare_tci(
+        speed, counts, train_end
+    )
+
+    logger.info(
+        "Selected cells: %d | TCI matrix: %s",
+        len(cells), tci.shape
+    )
+
+    logger.info(
+        "Observed values: %d",
+        int(observed.sum())
+    )
+
+    generate_datasets(
+        tci, observed, train_end, val_end, args.output
+    )
+
+    logger.info("Preprocessing completed successfully.")
 
 
 if __name__ == "__main__":

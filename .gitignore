@@ -1,11 +1,19 @@
-# Raw dataset (do not upload)
+# Raw dataset: never upload
 data/raw/
 
-# Processed datasets and model checkpoints
-data/processed/*.npz
-checkpoints/
-*.pt
-*.pth
+# Ignore generated data by default
+data/processed/*
+!data/processed/windows_8.npz
+!data/processed/windows_16.npz
+!data/processed/windows_24.npz
+
+# Ignore checkpoints by default
+checkpoints/*
+!checkpoints/lstm_8step.pt
+!checkpoints/lstm_16step.pt
+!checkpoints/lstm_24step.pt
+
+# Other model artifacts
 *.keras
 *.h5
 

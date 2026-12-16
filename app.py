@@ -1,19 +1,27 @@
 
-from pathlib import Path
-
+import streamlit as st
 import numpy as np
 import pandas as pd
-import streamlit as st
 import torch
+import altair as alt
+
+from pathlib import Path
 
 from src.models.lstm import LSTMCongestionForecaster
 
 
 # --------------------------------------------------
-# Configuration
+# Application configuration
 # --------------------------------------------------
 
+st.set_page_config(
+    page_title="Traffic Congestion Predictor",
+    page_icon="🚦",
+    layout="wide",
+)
+
 ROOT = Path(__file__).resolve().parent
+
 CHECKPOINT_DIR = ROOT / "checkpoints"
 DATA_DIR = ROOT / "data" / "processed"
 
@@ -23,32 +31,54 @@ WINDOWS = {
     "6 hours": 24,
 }
 
-st.set_page_config(
-    page_title="Traffic Congestion Predictor",
-    page_icon="🚦",
-    layout="wide",
-)
+DEVICE = torch.device("cpu")
 
 
 # --------------------------------------------------
-# Load datasets and models
+# Dataset loading
 # --------------------------------------------------
 
 @st.cache_data
-def load_dataset(steps):
-    path = DATA_DIR / f"windows_{steps}.npz"
+def load_dataset(window_steps):
 
-    with np.load(path, allow_pickle=False) as data:
-        mask = data["split"] == "test"
+    data_path = DATA_DIR / f"windows_{window_steps}.npz"
 
-        X = data["X"][mask].copy()
-        y = data["y"][mask].copy()
+    if not data_path.exists():
+        raise FileNotFoundError(
+            f"Dataset not found: {data_path}"
+        )
 
-    return X, y
+    data = np.load(data_path)
 
+    X = data["X"]
+    y = data["y"]
+    split = data["split"]
+
+    test_mask = split == "test"
+
+    X_test = X[test_mask].astype(np.float32)
+    y_test = y[test_mask].astype(np.float32)
+
+    return X_test, y_test
+
+
+# --------------------------------------------------
+# Model loading
+# --------------------------------------------------
 
 @st.cache_resource
-def load_model(steps):
+def load_model(window_steps):
+
+    checkpoint_path = (
+        CHECKPOINT_DIR /
+        f"lstm_{window_steps}step.pt"
+    )
+
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(
+            f"Checkpoint not found: {checkpoint_path}"
+        )
+
     model = LSTMCongestionForecaster(
         input_size=1,
         hidden_size=64,
@@ -56,55 +86,64 @@ def load_model(steps):
         dropout=0.2,
     )
 
-    checkpoint_path = CHECKPOINT_DIR / f"lstm_{steps}step.pt"
-
     state_dict = torch.load(
         checkpoint_path,
-        map_location="cpu",
+        map_location=DEVICE,
         weights_only=True,
     )
 
     model.load_state_dict(state_dict)
+
+    model.to(DEVICE)
     model.eval()
 
     return model
 
 
+# --------------------------------------------------
+# Prediction
+# --------------------------------------------------
+
 def predict(model, sequence):
-    tensor = torch.from_numpy(
-        sequence.astype(np.float32)
+
+    input_tensor = torch.from_numpy(
+        np.asarray(sequence, dtype=np.float32)
     ).unsqueeze(0).unsqueeze(-1)
 
+    input_tensor = input_tensor.to(DEVICE)
+
     with torch.no_grad():
-        prediction = model(tensor).item()
 
-    return float(prediction)
+        prediction = model(input_tensor)
 
-
-def tci_description(value):
-    return f"{value:.4f} (TCI scale: 0–1)"
+    return float(prediction.cpu().item())
 
 
 # --------------------------------------------------
-# Application interface
+# Main application
 # --------------------------------------------------
 
 st.title("🚦 Traffic Congestion Predictor")
 
 st.markdown(
     """
-    **Short-term traffic congestion forecasting using LSTM**
+    This application demonstrates short-term traffic
+    congestion forecasting using LSTM neural networks.
 
-    This demonstration uses historical test observations from
-    the Porto taxi trajectory dataset to predict the Traffic
-    Congestion Index (TCI) 30 minutes ahead.
+    Select a historical observation window and explore
+    the model's prediction for the next 30 minutes.
     """
 )
 
 st.info(
-    "This is an offline demonstration using historical test data. "
-    "It does not provide live traffic information."
+    "This demonstration uses historical test observations "
+    "from Porto taxi GPS data. It does not provide live traffic predictions."
 )
+
+
+# --------------------------------------------------
+# Sidebar controls
+# --------------------------------------------------
 
 st.sidebar.header("Prediction settings")
 
@@ -116,38 +155,56 @@ selected_window = st.sidebar.selectbox(
 
 steps = WINDOWS[selected_window]
 
-st.sidebar.caption(
-    f"{steps} observations × 15 minutes = {steps * 15 // 60} hours"
-)
-
 compare_models = st.sidebar.checkbox(
     "Compare all three models",
-    value=True,
+    value=False,
 )
 
+
 # --------------------------------------------------
-# Load selected test sample
+# Load selected model and dataset
 # --------------------------------------------------
 
-X, y = load_dataset(steps)
+try:
+
+    X_test, y_test = load_dataset(steps)
+
+    model = load_model(steps)
+
+except Exception as error:
+
+    st.error(f"Unable to load model or dataset: {error}")
+    st.stop()
+
+
+# --------------------------------------------------
+# Sample selection
+# --------------------------------------------------
 
 sample_index = st.sidebar.slider(
     "Test sample index",
     min_value=0,
-    max_value=len(X) - 1,
+    max_value=len(X_test) - 1,
     value=0,
+    step=1,
 )
 
-selected_sequence = X[sample_index]
-actual_value = float(y[sample_index])
+selected_sequence = X_test[sample_index]
 
-selected_model = load_model(steps)
-selected_prediction = predict(selected_model, selected_sequence)
+actual_value = float(y_test[sample_index])
 
-persistence_prediction = float(selected_sequence[-1])
+selected_prediction = predict(
+    model,
+    selected_sequence,
+)
+
+persistence_prediction = float(
+    selected_sequence[-1]
+)
+
 
 # --------------------------------------------------
-# Main prediction metrics
+# Prediction results
 # --------------------------------------------------
 
 st.subheader("Prediction results")
@@ -155,56 +212,208 @@ st.subheader("Prediction results")
 col1, col2, col3 = st.columns(3)
 
 with col1:
-    st.metric(
-        "Predicted TCI",
-        f"{selected_prediction:.4f}",
-    )
 
-with col2:
     st.metric(
-        "Actual TCI",
+        "Actual future TCI",
         f"{actual_value:.4f}",
     )
 
-with col3:
+with col2:
+
     st.metric(
-        "Persistence baseline",
+        "LSTM prediction",
+        f"{selected_prediction:.4f}",
+        delta=f"{selected_prediction - actual_value:+.4f}",
+    )
+
+with col3:
+
+    st.metric(
+        "Persistence prediction",
         f"{persistence_prediction:.4f}",
     )
 
-st.caption(
-    "The actual TCI is displayed for evaluation because "
-    "the selected observation belongs to the held-out test set."
-)
 
 # --------------------------------------------------
-# Historical sequence and forecast chart
+# Historical traffic congestion graph
 # --------------------------------------------------
 
-st.subheader("Historical traffic congestion")
+st.subheader("Historical traffic congestion and forecast")
 
-history_labels = [
-    f"-{15 * (steps - 1 - i)} min"
+# Historical observations:
+# Each observation represents 15 minutes.
+# The final input observation is time 0.
+
+history_minutes = [
+    -15 * (steps - 1 - i)
     for i in range(steps)
 ]
 
-chart_data = pd.DataFrame(
+history_data = pd.DataFrame(
     {
-        "Historical TCI": list(selected_sequence) + [np.nan],
-        "Actual future TCI": [np.nan] * steps + [actual_value],
-        "LSTM prediction": [np.nan] * steps + [selected_prediction],
-        "Persistence prediction": [np.nan] * steps
-        + [persistence_prediction],
-    },
-    index=history_labels + ["+30 min"],
+        "Minutes": history_minutes,
+        "TCI": selected_sequence,
+    }
 )
 
-st.line_chart(chart_data, height=350)
+# Three forecast values at the same future time.
+
+forecast_data = pd.DataFrame(
+    {
+        "Minutes": [30, 30, 30],
+
+        "TCI": [
+            actual_value,
+            selected_prediction,
+            persistence_prediction,
+        ],
+
+        "Forecast": [
+            "Actual future TCI",
+            "LSTM prediction",
+            "Persistence prediction",
+        ],
+    }
+)
+
+# Historical line.
+
+history_chart = (
+    alt.Chart(history_data)
+    .mark_line(
+        color="#2878B5",
+        strokeWidth=3,
+        point=alt.OverlayMarkDef(
+            filled=True,
+            size=55,
+        ),
+    )
+    .encode(
+        x=alt.X(
+            "Minutes:Q",
+            title="Minutes relative to final input observation",
+            scale=alt.Scale(
+                domain=[
+                    -15 * (steps - 1),
+                    40,
+                ]
+            ),
+        ),
+
+        y=alt.Y(
+            "TCI:Q",
+            title="Traffic Congestion Index",
+            scale=alt.Scale(domain=[0, 1]),
+        ),
+
+        tooltip=[
+            alt.Tooltip("Minutes:Q", title="Minutes"),
+            alt.Tooltip("TCI:Q", title="Historical TCI", format=".4f"),
+        ],
+    )
+)
+
+# Forecast markers.
+
+forecast_chart = (
+    alt.Chart(forecast_data)
+    .mark_point(
+        filled=True,
+        size=220,
+        stroke="white",
+        strokeWidth=1.5,
+    )
+    .encode(
+        x=alt.X(
+            "Minutes:Q",
+            title="Minutes relative to final input observation",
+        ),
+
+        y=alt.Y(
+            "TCI:Q",
+            title="Traffic Congestion Index",
+            scale=alt.Scale(domain=[0, 1]),
+        ),
+
+        color=alt.Color(
+            "Forecast:N",
+            title="Forecast values",
+            scale=alt.Scale(
+                domain=[
+                    "Actual future TCI",
+                    "LSTM prediction",
+                    "Persistence prediction",
+                ],
+                range=[
+                    "#2CA02C",
+                    "#E45756",
+                    "#F2A541",
+                ],
+            ),
+        ),
+
+        shape=alt.Shape(
+            "Forecast:N",
+            title="Forecast values",
+            scale=alt.Scale(
+                domain=[
+                    "Actual future TCI",
+                    "LSTM prediction",
+                    "Persistence prediction",
+                ],
+                range=[
+                    "circle",
+                    "diamond",
+                    "square",
+                ],
+            ),
+        ),
+
+        tooltip=[
+            alt.Tooltip("Forecast:N", title="Forecast"),
+            alt.Tooltip("TCI:Q", title="TCI", format=".4f"),
+            alt.Tooltip("Minutes:Q", title="Forecast time"),
+        ],
+    )
+)
+
+# Forecast time reference line.
+
+forecast_reference = (
+    alt.Chart(
+        pd.DataFrame({"Minutes": [30]})
+    )
+    .mark_rule(
+        color="gray",
+        strokeDash=[5, 5],
+        opacity=0.7,
+    )
+    .encode(
+        x="Minutes:Q",
+    )
+)
+
+# Combine all chart layers.
+
+final_chart = (
+    history_chart +
+    forecast_reference +
+    forecast_chart
+).properties(
+    height=400,
+).interactive()
+
+st.altair_chart(
+    final_chart,
+    use_container_width=True,
+)
 
 st.caption(
-    "Each historical observation represents a 15-minute interval. "
-    "The forecast target is 30 minutes after the final input observation."
+    "Historical observations are recorded every 15 minutes. "
+    "The forecast target is 30 minutes after the final input observation. "
+    "Hover over the forecast markers to inspect their exact values."
 )
+
 
 # --------------------------------------------------
 # Compare all three models
@@ -220,23 +429,28 @@ if compare_models:
 
         model_X, model_y = load_dataset(window_steps)
 
-        model = load_model(window_steps)
+        comparison_model = load_model(window_steps)
 
         prediction = predict(
-            model,
+            comparison_model,
             model_X[sample_index],
+        )
+
+        actual = float(model_y[sample_index])
+
+        persistence = float(
+            model_X[sample_index][-1]
         )
 
         comparison.append(
             {
                 "Input window": label,
                 "Predicted TCI": round(prediction, 5),
-                "Actual TCI": round(float(model_y[sample_index]), 5),
-                "Persistence": round(
-                    float(model_X[sample_index][-1]), 5
-                ),
+                "Actual TCI": round(actual, 5),
+                "Persistence": round(persistence, 5),
                 "Absolute error": round(
-                    abs(prediction - float(model_y[sample_index])), 5
+                    abs(prediction - actual),
+                    5,
                 ),
             }
         )
@@ -248,6 +462,7 @@ if compare_models:
         use_container_width=True,
         hide_index=True,
     )
+
 
 # --------------------------------------------------
 # Methodology
@@ -275,15 +490,10 @@ with st.expander("About the model and methodology"):
         **Evaluation**
 
         - Held-out chronological test observations
-        - Mean Absolute Error can be inspected per sample
+        - Mean Absolute Error and RMSE used for evaluation
         - Persistence baseline uses the last historical TCI value
 
-        The TCI is a continuous value between 0 and 1.
+        The Traffic Congestion Index (TCI) is a continuous
+        value between 0 and 1.
         """
     )
-
-st.divider()
-
-st.caption(
-    "Academic project – Traffic Congestion Prediction Using LSTM and Probe Data"
-)

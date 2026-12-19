@@ -11,19 +11,15 @@ from src.models.lstm import LSTMCongestionForecaster
 
 
 # --------------------------------------------------
-# Application configuration
+# Project configuration
 # --------------------------------------------------
 
-st.set_page_config(
-    page_title="Traffic Congestion Predictor",
-    page_icon="🚦",
-    layout="wide",
-)
+PROJECT_DIR = Path(__file__).resolve().parent
 
-ROOT = Path(__file__).resolve().parent
+CHECKPOINT_DIR = PROJECT_DIR / "checkpoints"
+DATA_DIR = PROJECT_DIR / "data" / "processed"
 
-CHECKPOINT_DIR = ROOT / "checkpoints"
-DATA_DIR = ROOT / "data" / "processed"
+DEVICE = torch.device("cpu")
 
 WINDOWS = {
     "2 hours": 8,
@@ -31,99 +27,18 @@ WINDOWS = {
     "6 hours": 24,
 }
 
-DEVICE = torch.device("cpu")
-
 
 # --------------------------------------------------
-# Dataset loading
+# Page configuration
 # --------------------------------------------------
 
-@st.cache_data
-def load_dataset(window_steps):
+st.set_page_config(
+    page_title="SmartTraffic - Congestion Prediction",
+    page_icon="🚦",
+    layout="wide",
+)
 
-    data_path = DATA_DIR / f"windows_{window_steps}.npz"
-
-    if not data_path.exists():
-        raise FileNotFoundError(
-            f"Dataset not found: {data_path}"
-        )
-
-    data = np.load(data_path)
-
-    X = data["X"]
-    y = data["y"]
-    split = data["split"]
-
-    test_mask = split == "test"
-
-    X_test = X[test_mask].astype(np.float32)
-    y_test = y[test_mask].astype(np.float32)
-
-    return X_test, y_test
-
-
-# --------------------------------------------------
-# Model loading
-# --------------------------------------------------
-
-@st.cache_resource
-def load_model(window_steps):
-
-    checkpoint_path = (
-        CHECKPOINT_DIR /
-        f"lstm_{window_steps}step.pt"
-    )
-
-    if not checkpoint_path.exists():
-        raise FileNotFoundError(
-            f"Checkpoint not found: {checkpoint_path}"
-        )
-
-    model = LSTMCongestionForecaster(
-        input_size=1,
-        hidden_size=64,
-        num_layers=2,
-        dropout=0.2,
-    )
-
-    state_dict = torch.load(
-        checkpoint_path,
-        map_location=DEVICE,
-        weights_only=True,
-    )
-
-    model.load_state_dict(state_dict)
-
-    model.to(DEVICE)
-    model.eval()
-
-    return model
-
-
-# --------------------------------------------------
-# Prediction
-# --------------------------------------------------
-
-def predict(model, sequence):
-
-    input_tensor = torch.from_numpy(
-        np.asarray(sequence, dtype=np.float32)
-    ).unsqueeze(0).unsqueeze(-1)
-
-    input_tensor = input_tensor.to(DEVICE)
-
-    with torch.no_grad():
-
-        prediction = model(input_tensor)
-
-    return float(prediction.cpu().item())
-
-
-# --------------------------------------------------
-# Main application
-# --------------------------------------------------
-
-st.title("🚦 Traffic Congestion Predictor")
+st.title("🚦 SmartTraffic: Traffic Congestion Prediction")
 
 st.markdown(
     """
@@ -139,6 +54,77 @@ st.info(
     "This demonstration uses historical test observations "
     "from Porto taxi GPS data. It does not provide live traffic predictions."
 )
+
+
+# --------------------------------------------------
+# Load dataset
+# --------------------------------------------------
+
+@st.cache_data
+def load_dataset(window_steps):
+
+    dataset_path = DATA_DIR / f"windows_{window_steps}.npz"
+
+    data = np.load(dataset_path)
+
+    X = data["X"]
+    y = data["y"]
+    split = data["split"]
+
+    test_mask = split == "test"
+
+    X_test = X[test_mask]
+    y_test = y[test_mask]
+
+    return X_test, y_test
+
+
+# --------------------------------------------------
+# Load model
+# --------------------------------------------------
+
+@st.cache_resource
+def load_model(window_steps):
+
+    model_path = CHECKPOINT_DIR / f"lstm_{window_steps}step.pt"
+
+    model = LSTMCongestionForecaster(
+        input_size=1,
+        hidden_size=64,
+        num_layers=2,
+        dropout=0.2,
+    )
+
+    state_dict = torch.load(
+        model_path,
+        map_location=DEVICE,
+        weights_only=True,
+    )
+
+    model.load_state_dict(state_dict)
+
+    model.to(DEVICE)
+    model.eval()
+
+    return model
+
+
+# --------------------------------------------------
+# Make prediction
+# --------------------------------------------------
+
+def predict(model, sequence):
+
+    x = torch.tensor(
+        sequence,
+        dtype=torch.float32,
+    ).reshape(1, -1, 1)
+
+    with torch.no_grad():
+
+        prediction = model(x.to(DEVICE))
+
+    return float(prediction.item())
 
 
 # --------------------------------------------------
@@ -240,10 +226,6 @@ with col3:
 
 st.subheader("Historical traffic congestion and forecast")
 
-# Historical observations:
-# Each observation represents 15 minutes.
-# The final input observation is time 0.
-
 history_minutes = [
     -15 * (steps - 1 - i)
     for i in range(steps)
@@ -256,7 +238,10 @@ history_data = pd.DataFrame(
     }
 )
 
-# Three forecast values at the same future time.
+
+# --------------------------------------------------
+# Forecast data
+# --------------------------------------------------
 
 forecast_data = pd.DataFrame(
     {
@@ -273,10 +258,21 @@ forecast_data = pd.DataFrame(
             "LSTM prediction",
             "Persistence prediction",
         ],
+
+        "Label": [
+            f"Actual: {actual_value:.4f}",
+            f"LSTM: {selected_prediction:.4f}",
+            f"Persistence: {persistence_prediction:.4f}",
+        ],
+
+        "LabelOffset": [0, -18, 18],
     }
 )
 
-# Historical line.
+
+# --------------------------------------------------
+# Historical line
+# --------------------------------------------------
 
 history_chart = (
     alt.Chart(history_data)
@@ -313,7 +309,10 @@ history_chart = (
     )
 )
 
-# Forecast markers.
+
+# --------------------------------------------------
+# Forecast markers
+# --------------------------------------------------
 
 forecast_chart = (
     alt.Chart(forecast_data)
@@ -324,14 +323,10 @@ forecast_chart = (
         strokeWidth=1.5,
     )
     .encode(
-        x=alt.X(
-            "Minutes:Q",
-            title="Minutes relative to final input observation",
-        ),
+        x=alt.X("Minutes:Q"),
 
         y=alt.Y(
             "TCI:Q",
-            title="Traffic Congestion Index",
             scale=alt.Scale(domain=[0, 1]),
         ),
 
@@ -377,7 +372,54 @@ forecast_chart = (
     )
 )
 
-# Forecast time reference line.
+
+# --------------------------------------------------
+# Forecast labels
+# --------------------------------------------------
+
+forecast_labels = (
+    alt.Chart(forecast_data)
+    .mark_text(
+        align="left",
+        dx=10,
+        fontSize=11,
+        fontWeight="bold",
+    )
+    .encode(
+        x=alt.X("Minutes:Q"),
+
+        y=alt.Y(
+            "TCI:Q",
+            scale=alt.Scale(domain=[0, 1]),
+        ),
+
+        yOffset=alt.YOffset("LabelOffset:Q"),
+
+        text="Label:N",
+
+        color=alt.Color(
+            "Forecast:N",
+            scale=alt.Scale(
+                domain=[
+                    "Actual future TCI",
+                    "LSTM prediction",
+                    "Persistence prediction",
+                ],
+                range=[
+                    "#2CA02C",
+                    "#E45756",
+                    "#F2A541",
+                ],
+            ),
+            legend=None,
+        ),
+    )
+)
+
+
+# --------------------------------------------------
+# Forecast reference line
+# --------------------------------------------------
 
 forecast_reference = (
     alt.Chart(
@@ -393,12 +435,16 @@ forecast_reference = (
     )
 )
 
-# Combine all chart layers.
+
+# --------------------------------------------------
+# Combine chart layers
+# --------------------------------------------------
 
 final_chart = (
-    history_chart +
-    forecast_reference +
-    forecast_chart
+    history_chart
+    + forecast_reference
+    + forecast_chart
+    + forecast_labels
 ).properties(
     height=400,
 ).interactive()
@@ -431,34 +477,32 @@ if compare_models:
 
         comparison_model = load_model(window_steps)
 
+        sequence = model_X[sample_index]
+
         prediction = predict(
             comparison_model,
-            model_X[sample_index],
+            sequence,
         )
 
         actual = float(model_y[sample_index])
 
-        persistence = float(
-            model_X[sample_index][-1]
-        )
+        persistence = float(sequence[-1])
 
         comparison.append(
             {
                 "Input window": label,
-                "Predicted TCI": round(prediction, 5),
-                "Actual TCI": round(actual, 5),
-                "Persistence": round(persistence, 5),
-                "Absolute error": round(
-                    abs(prediction - actual),
-                    5,
-                ),
+                "Actual TCI": actual,
+                "LSTM prediction": prediction,
+                "Persistence prediction": persistence,
+                "LSTM absolute error": abs(prediction - actual),
+                "Persistence absolute error": abs(persistence - actual),
             }
         )
 
     comparison_df = pd.DataFrame(comparison)
 
     st.dataframe(
-        comparison_df,
+        comparison_df.round(4),
         use_container_width=True,
         hide_index=True,
     )
@@ -468,32 +512,33 @@ if compare_models:
 # Methodology
 # --------------------------------------------------
 
-with st.expander("About the model and methodology"):
+with st.expander("About the methodology"):
 
     st.markdown(
         """
-        **Model architecture**
+        **Dataset:** Porto taxi GPS trajectories (ECML/PKDD 2015).
 
-        - Two-layer LSTM
-        - Hidden size: 64
-        - Dropout: 0.2
-        - Sigmoid output layer
-        - Continuous TCI regression
+        **Temporal aggregation:** 15-minute intervals.
 
-        **Dataset**
+        **Congestion indicator:** Traffic Congestion Index (TCI),
+        calculated from average speed relative to estimated
+        free-flow speed.
 
-        - Porto taxi GPS trajectories
-        - 15-minute temporal aggregation
-        - Historical input windows: 2, 4 and 6 hours
-        - Forecast horizon: 30 minutes
+        **Prediction model:** Long Short-Term Memory (LSTM).
 
-        **Evaluation**
+        **Input windows:**
+        - 2 hours (8 observations)
+        - 4 hours (16 observations)
+        - 6 hours (24 observations)
 
-        - Held-out chronological test observations
-        - Mean Absolute Error and RMSE used for evaluation
-        - Persistence baseline uses the last historical TCI value
+        **Forecast horizon:** 30 minutes.
 
-        The Traffic Congestion Index (TCI) is a continuous
-        value between 0 and 1.
+        **Evaluation:** Mean Absolute Error (MAE),
+        Root Mean Squared Error (RMSE), and R².
+
+        **Baseline:** Persistence prediction, using the
+        last observed TCI as the future prediction.
+
+        The models are evaluated using chronological test data.
         """
     )

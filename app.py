@@ -6,7 +6,6 @@ import torch
 import altair as alt
 
 from pathlib import Path
-
 from src.models.lstm import LSTMCongestionForecaster
 
 
@@ -73,10 +72,7 @@ def load_dataset(window_steps):
 
     test_mask = split == "test"
 
-    X_test = X[test_mask]
-    y_test = y[test_mask]
-
-    return X_test, y_test
+    return X[test_mask], y[test_mask]
 
 
 # --------------------------------------------------
@@ -265,7 +261,12 @@ forecast_data = pd.DataFrame(
             f"Persistence: {persistence_prediction:.4f}",
         ],
 
-        "LabelOffset": [0, -18, 18],
+        # Label positions are separate from actual marker positions.
+        "LabelTCI": [
+            actual_value,
+            min(selected_prediction + 0.04, 0.95),
+            max(persistence_prediction - 0.04, 0.05),
+        ],
     }
 )
 
@@ -389,11 +390,9 @@ forecast_labels = (
         x=alt.X("Minutes:Q"),
 
         y=alt.Y(
-            "TCI:Q",
+            "LabelTCI:Q",
             scale=alt.Scale(domain=[0, 1]),
         ),
-
-        yOffset=alt.YOffset("LabelOffset:Q"),
 
         text="Label:N",
 

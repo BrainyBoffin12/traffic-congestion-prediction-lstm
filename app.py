@@ -291,7 +291,7 @@ history_chart = (
             scale=alt.Scale(
                 domain=[
                     -15 * (steps - 1),
-                    40,
+                    100,
                 ]
             ),
         ),
